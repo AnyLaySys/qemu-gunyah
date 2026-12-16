@@ -1,0 +1,103 @@
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -364,6 +364,10 @@
+       physical_dev->KHR_external_memory_fd = true;
+    if (physical_dev->host_external_fence_win32)
+       physical_dev->KHR_external_fence_fd = true;
++   physical_dev->guest_sync_fd_semaphore =
++      physical_dev->host_external_memory_host &&
++      !physical_dev->host_external_semaphore_win32 &&
++      !physical_dev->KHR_external_semaphore_fd;
+    if (physical_dev->host_external_semaphore_win32)
+       physical_dev->KHR_external_semaphore_fd = true;
+ 
+@@ -389,7 +393,7 @@
+       }
+    }
+ 
+-   if (physical_dev->host_external_semaphore_win32 &&
++   if ((physical_dev->host_external_semaphore_win32 || physical_dev->guest_sync_fd_semaphore) &&
+        !vkr_physical_device_has_extension(exts, advertised_count,
+                                           "VK_KHR_external_semaphore_fd")) {
+       if (!vkr_physical_device_append_extension(exts, count + extra_guest_exts,
+@@ -428,6 +432,7 @@
+     * way, so toggling is free.
+     */
+    if (physical_dev->host_external_memory_win32 &&
++       !physical_dev->host_external_memory_host &&
+        getenv("WINQ_DMABUF_SHIM_OFF") == NULL) {
+       const bool had_dma_buf_from_host = physical_dev->EXT_external_memory_dma_buf;
+       if (!had_dma_buf_from_host &&
+@@ -1194,6 +1199,25 @@
+    struct vn_physical_device_proc_table *vk = &physical_dev->proc_table;
+ 
+ #ifdef _WIN32
++   if (physical_dev->guest_sync_fd_semaphore &&
++       args->pExternalSemaphoreInfo->handleType ==
++          VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT) {
++      const VkSemaphoreTypeCreateInfo *type = NULL;
++      for (const VkBaseInStructure *next = args->pExternalSemaphoreInfo->pNext;
++           next; next = next->pNext) {
++         if (next->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) {
++            type = (const VkSemaphoreTypeCreateInfo *)next;
++            break;
++         }
++      }
++      args->pExternalSemaphoreProperties->exportFromImportedHandleTypes = 0;
++      args->pExternalSemaphoreProperties->compatibleHandleTypes =
++         VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
++      args->pExternalSemaphoreProperties->externalSemaphoreFeatures =
++         !type || type->semaphoreType == VK_SEMAPHORE_TYPE_BINARY
++            ? VK_EXTERNAL_SEMAPHORE_FEATURE_IMPORTABLE_BIT : 0;
++      return;
++   }
+    if (physical_dev->host_external_semaphore_win32 &&
+        args->pExternalSemaphoreInfo->handleType ==
+           VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT) {
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -31,6 +31,7 @@
+    bool host_external_memory_host;
+    bool host_external_fence_win32;
+    bool host_external_semaphore_win32;
++   bool guest_sync_fd_semaphore;
+ 
+    /* Windows-host synthesis of Linux dma-buf + modifier extensions.
+     * When true, vkr advertises VK_EXT_external_memory_dma_buf and
+--- a/src/venus/vkr_queue.c
++++ b/src/venus/vkr_queue.c
+@@ -602,7 +602,21 @@
+ vkr_dispatch_vkCreateSemaphore(struct vn_dispatch_context *dispatch,
+                                struct vn_command_vkCreateSemaphore *args)
+ {
+-   vkr_semaphore_create_and_add(dispatch->data, args);
++#ifdef _WIN32
++   struct vkr_device *dev = vkr_device_from_handle(args->device);
++   if (dev->physical_device->guest_sync_fd_semaphore) {
++      for (VkBaseOutStructure *next = (void *)args->pCreateInfo->pNext;
++           next; next = next->pNext) {
++         if (next->sType == VK_STRUCTURE_TYPE_EXPORT_SEMAPHORE_CREATE_INFO) {
++            VkExportSemaphoreCreateInfo *export_info = (void *)next;
++            export_info->handleTypes &= ~VK_EXTERNAL_SEMAPHORE_HANDLE_TYPE_SYNC_FD_BIT;
++            break;
++         }
++      }
++   }
++#endif
++   if (!vkr_semaphore_create_and_add(dispatch->data, args))
++      vkr_log("vkCreateSemaphore failed: %d", args->ret);
+ }
+ 
+ static void
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -33,6 +33,9 @@
+                                  const char *name)
+ {
+ #ifdef _WIN32
++   if (physical_dev->guest_sync_fd_semaphore &&
++       !strcmp(name, VK_KHR_EXTERNAL_SEMAPHORE_FD_EXTENSION_NAME))
++      return NULL;
+    if (!strcmp(name, "VK_KHR_external_memory_fd") &&
+        physical_dev->host_external_memory_win32)
+       return "VK_KHR_external_memory_win32";

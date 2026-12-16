@@ -1,0 +1,135 @@
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 35aadba..76d4be1 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -1372,6 +1372,10 @@ tu_get_properties(struct tu_physical_device *pdevice,
+    tu_get_physical_device_properties_1_2(pdevice, props);
+    tu_get_physical_device_properties_1_3(pdevice, props);
+
++#ifdef TU_HAS_WINDOWS
++   props->minImportedHostPointerAlignment = 4096;
++#endif
++
+    /* VK_KHR_compute_shader_derivatives */
+    props->meshAndTaskShaderDerivatives = false;
+
+@@ -3842,7 +3846,10 @@ tu_AllocateMemory(VkDevice _device,
+ #ifdef TU_HAS_WINDOWS
+    const auto *win32_import =
+       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_WIN32_HANDLE_INFO_KHR);
+-   if ((win32_import && win32_import->handleType) ||
++   const auto *host_import =
++      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
++   if ((host_import && host_import->handleType) ||
++       (win32_import && win32_import->handleType) ||
+        (mem->vk.export_handle_types & VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)) {
+       result = tu_windows_alloc_external(device, mem, pAllocateInfo);
+    } else
+diff --git a/src/freedreno/vulkan/tu_knl_windows.cc b/src/freedreno/vulkan/tu_knl_windows.cc
+index 6f058ea..f9b1ea3 100644
+--- a/src/freedreno/vulkan/tu_knl_windows.cc
++++ b/src/freedreno/vulkan/tu_knl_windows.cc
+@@ -251,31 +251,42 @@ VkResult tu_windows_alloc_external(tu_device *dev, tu_device_memory *mem,
+       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    const uint32_t size = align64(info->allocationSize, 4096);
+
++   const auto *host = vk_find_struct_const(info->pNext, IMPORT_MEMORY_HOST_POINTER_INFO_EXT);
++   if (host && (host->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++                !host->pHostPointer ||
++                (((uintptr_t)host->pHostPointer | info->allocationSize) & 4095)))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++
+    HANDLE section = nullptr;
+-   HANDLE process = GetCurrentProcess();
+-   if (import && import->handleType) {
+-      if (import->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)
+-         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+-      if (import->name)
+-         section = OpenFileMappingW(FILE_MAP_WRITE, FALSE, import->name);
+-      else
+-         DuplicateHandle(process, import->handle, process, &section, 0, FALSE, DUPLICATE_SAME_ACCESS);
++   void *map;
++   if (host) {
++      map = host->pHostPointer;
+    } else {
+-      section = CreateFileMappingW(INVALID_HANDLE_VALUE,
+-         export_info ? const_cast<SECURITY_ATTRIBUTES *>(export_info->pAttributes) : nullptr,
+-         PAGE_READWRITE, 0, size, export_info ? export_info->name : nullptr);
+-      if (section && GetLastError() == ERROR_ALREADY_EXISTS) {
+-         CloseHandle(section);
+-         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++      HANDLE process = GetCurrentProcess();
++      if (import && import->handleType) {
++         if (import->handleType != VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT)
++            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         if (import->name)
++            section = OpenFileMappingW(FILE_MAP_WRITE, FALSE, import->name);
++         else
++            DuplicateHandle(process, import->handle, process, &section, 0, FALSE, DUPLICATE_SAME_ACCESS);
++      } else {
++         section = CreateFileMappingW(INVALID_HANDLE_VALUE,
++            export_info ? const_cast<SECURITY_ATTRIBUTES *>(export_info->pAttributes) : nullptr,
++            PAGE_READWRITE, 0, size, export_info ? export_info->name : nullptr);
++         if (section && GetLastError() == ERROR_ALREADY_EXISTS) {
++            CloseHandle(section);
++            return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++         }
+       }
+-   }
+-   if (!section)
+-      return import ? VK_ERROR_INVALID_EXTERNAL_HANDLE : VK_ERROR_OUT_OF_HOST_MEMORY;
++      if (!section)
++         return import ? VK_ERROR_INVALID_EXTERNAL_HANDLE : VK_ERROR_OUT_OF_HOST_MEMORY;
+
+-   void *map = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, size);
+-   if (!map) {
+-      CloseHandle(section);
+-      return import ? VK_ERROR_INVALID_EXTERNAL_HANDLE : VK_ERROR_MEMORY_MAP_FAILED;
++      map = MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, size);
++      if (!map) {
++         CloseHandle(section);
++         return import ? VK_ERROR_INVALID_EXTERNAL_HANDLE : VK_ERROR_MEMORY_MAP_FAILED;
++      }
+    }
+
+    auto bo = (tu_bo *)vk_zalloc(&dev->vk.alloc, sizeof(tu_bo), 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+@@ -283,8 +294,10 @@ VkResult tu_windows_alloc_external(tu_device *dev, tu_device_memory *mem,
+    GPU_ALLOCATION allocation;
+    if (!bo || !a830_ioctl(dev->windows_handle, GPU_IOCTL_PIN, &pin, sizeof(pin),
+                           &allocation, sizeof(allocation))) {
+-      UnmapViewOfFile(map);
+-      CloseHandle(section);
++      if (section) {
++         UnmapViewOfFile(map);
++         CloseHandle(section);
++      }
+       vk_free(&dev->vk.alloc, bo);
+       return bo ? VK_ERROR_OUT_OF_DEVICE_MEMORY : VK_ERROR_OUT_OF_HOST_MEMORY;
+    }
+@@ -333,6 +346,18 @@ tu_GetMemoryWin32HandlePropertiesKHR(VkDevice device, VkExternalMemoryHandleType
+    return VK_SUCCESS;
+ }
+
++VKAPI_ATTR VkResult VKAPI_CALL
++tu_GetMemoryHostPointerPropertiesEXT(VkDevice device, VkExternalMemoryHandleTypeFlagBits type,
++                                     const void *pointer, VkMemoryHostPointerPropertiesEXT *props)
++{
++   VK_FROM_HANDLE(tu_device, dev, device);
++   if (type != VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT ||
++       !pointer || ((uintptr_t)pointer & 4095))
++      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   props->memoryTypeBits = BITFIELD_MASK(dev->physical_device->memory.non_lazy_type_count);
++   return VK_SUCCESS;
++}
++
+ static VkResult bo_map(tu_device *dev,tu_bo *bo,void *placed) {
+    if(placed)return VK_ERROR_MEMORY_MAP_FAILED;
+    if(bo->map)return VK_SUCCESS;
+@@ -571,6 +596,7 @@ VkResult tu_knl_windows_load(tu_instance *instance) {
+    auto &ext=device->vk.supported_extensions;
+    DWORD bytes;
+    ext.KHR_external_memory_win32=DeviceIoControl(handle,GPU_IOCTL_PIN,nullptr,0,nullptr,0,&bytes,nullptr);
++   ext.EXT_external_memory_host = ext.KHR_external_memory_win32;
+    ext.KHR_external_fence_fd=ext.KHR_external_memory_fd=ext.KHR_external_semaphore_fd=false;
+    ext.EXT_external_memory_dma_buf=ext.EXT_image_drm_format_modifier=ext.EXT_map_memory_placed=false;
+    ext.KHR_calibrated_timestamps=ext.EXT_calibrated_timestamps=false;

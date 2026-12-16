@@ -1,0 +1,495 @@
+diff --git a/meson.build b/meson.build
+index f70ae00..c1aeda7 100644
+--- a/meson.build
++++ b/meson.build
+@@ -85,7 +85,7 @@ with_host_darwin = host_machine.system() == 'darwin'
+ not_found = dependency('', required: false)
+ gbm_dep = not_found
+ thread_dep = dependency('threads')
+-epoxy_dep = dependency('epoxy', version: '>= 1.5.4')
++epoxy_dep = not_found
+ m_dep = cc.find_library('m', required : false)
+ dl_dep = not_found
+ if not with_host_windows and not with_host_darwin
+@@ -348,7 +348,7 @@ if with_check_gl_errors
+ endif
+ 
+ with_venus = get_option('venus')
+-with_render_server = with_venus
++with_render_server = false
+ with_render_server_worker = get_option('render-server-worker')
+ render_server_install_dir = get_option('prefix') / get_option('libexecdir')
+ if with_venus
+@@ -451,7 +451,7 @@ endif
+ 
+ subdir('src')
+ if not with_host_windows
+-   subdir('vtest')
++   
+ endif
+ 
+ if with_render_server and not with_host_windows
+diff --git a/src/mesa/compat/c11/threads_win32.h b/src/mesa/compat/c11/threads_win32.h
+index 9f00d44..be25122 100644
+--- a/src/mesa/compat/c11/threads_win32.h
++++ b/src/mesa/compat/c11/threads_win32.h
+@@ -175,7 +175,7 @@ static int impl_tss_dtor_register(tss_t key, tss_dtor_t dtor)
+     return 0;
+ }
+ 
+-static void impl_tss_dtor_invoke()
++static void impl_tss_dtor_invoke(void)
+ {
+     int i;
+     for (i = 0; i < EMULATED_THREADS_TSS_DTOR_SLOTNUM; i++) {
+diff --git a/src/mesa/util/os_file.c b/src/mesa/util/os_file.c
+index f35b516..44d3879 100644
+--- a/src/mesa/util/os_file.c
++++ b/src/mesa/util/os_file.c
+@@ -108,16 +108,12 @@ os_fd_is_handle_token(int fd)
+ HANDLE
+ os_get_win32_handle_from_fd(int fd)
+ {
+-   intptr_t crt_handle = _get_osfhandle(fd);
+-   if (crt_handle != -1)
+-      return (HANDLE)crt_handle;
+-
+    os_win32_handle_ensure_init();
+    EnterCriticalSection(&os_win32_handle_mutex);
+    const ptrdiff_t idx = os_win32_handle_find_index_locked(fd);
+    HANDLE handle = idx >= 0 ? os_win32_handles[idx].handle : INVALID_HANDLE_VALUE;
+    LeaveCriticalSection(&os_win32_handle_mutex);
+-   return handle;
++   return idx >= 0 ? handle : (HANDLE)_get_osfhandle(fd);
+ }
+ 
+ int
+diff --git a/src/meson.build b/src/meson.build
+index ecb99c9..3fc2968 100644
+--- a/src/meson.build
++++ b/src/meson.build
+@@ -27,7 +27,7 @@ subdir('gallium')
+ virgl_sources = [
+    'virgl_context.c',
+    'virgl_fence.c',
+-   'virgl_resource.c',
++   'virgl_resource.c', 'virgl_context.c',
+    'virgl_util.c',
+ ]
+ 
+@@ -167,150 +167,15 @@ else
+   ]
+ endif
+ 
+-virgl_depends = [
+-   gallium_dep,
+-   epoxy_dep,
+-   libdrm_dep,
+-   thread_dep,
+-   m_dep,
+-   dl_dep,
+-]
+-
+-if with_tracing == 'perfetto'
+-   virgl_depends += [vperfetto_min_dep]
+-endif
+-
+-if with_tracing == 'percetto'
+-   virgl_depends += [percetto_dep]
+-endif
+-
+-if with_tracing == 'sysprof'
+-   virgl_depends += [sysprof_dep]
+-endif
+-
+-virgl_sources += vrend_sources
+-
+-if gbm_dep.found()
+-   virgl_sources += vrend_winsys_gbm_sources
+-   virgl_depends += [gbm_dep]
+-endif
+-
+-if have_egl
+-   virgl_sources += vrend_winsys_egl_sources
+-endif
+-
+-if have_glx
+-   virgl_sources += vrend_winsys_glx_sources
+-   virgl_depends += [glx_dep]
+-endif
+-
+-if with_venus
+-   virgl_sources += venus_sources
+-   virgl_sources += venus_codegen
+-   virgl_depends += [venus_dep]
+-endif
+-
+-if with_drm_renderers
+-   virgl_sources += drm_sources
+-endif
+-
+-if with_drm_msm
+-   virgl_sources += drm_msm_sources
+-endif
+-
+-if with_drm_amdgpu
+-   virgl_sources += drm_amdgpu_sources
+-   virgl_depends += [libdrm_amdgpu_dep]
+-endif
+-
+-if with_drm_asahi
+-   virgl_sources += drm_asahi_sources
+-endif
+-
+-if with_drm_panfrost
+-   virgl_sources += drm_panfrost_sources
+-endif
+-
+-if with_drm_i915
+-   virgl_sources += drm_i915_sources
+-endif
+-
+-if with_render_server
+-   virgl_sources += proxy_sources
+-endif
+-
+-if with_video
+-  virgl_sources += video_sources
+-  if host_machine.system() == 'windows'
+-    cc = meson.get_compiler('c')
+-    virgl_depends += [
+-      cc.find_library('d3d11'),
+-      cc.find_library('dxgi'),
+-      cc.find_library('dxguid'),
+-      cc.find_library('uuid'),
+-      # Media Foundation — required for the hardware MFT-backed H.264/HEVC
+-      # encode path in virgl_video_win32.c.
+-      cc.find_library('mfplat'),
+-      cc.find_library('mfuuid'),
+-      cc.find_library('mf'),
+-      cc.find_library('mfreadwrite'),
+-      cc.find_library('ole32'),
+-      cc.find_library('strmiids'),
+-    ]
+-  else
+-    virgl_depends += [libva_dep, libvadrm_dep]
+-  endif
+-endif
+-
+-if with_host_windows
+-  virgl_sources += ['mman_win32.c']
+-  virgl_depends += [meson.get_compiler('c').find_library('ws2_32')]
+-  # winmm for timeBeginPeriod (system timer resolution control)
+-  virgl_depends += [meson.get_compiler('c').find_library('winmm')]
+-endif
+-
+-libvirgl = static_library(
+-   'virgl',
+-   virgl_sources,
+-   include_directories: [inc_gallium, inc_configuration, 'venus', 'drm'],
+-   dependencies : [virgl_depends, drm_uapi_dep],
++shared_library(
++   'gh-venus',
++   venus_sources + venus_codegen + ['venus/gh_blob.c', 'virgl_util.c', 'virgl_resource.c', 'virgl_context.c', 'mman_win32.c', 'gallium/auxiliary/util/u_hash_table.c'],
++   include_directories : [inc_gallium, inc_configuration, 'venus', 'drm'],
++   dependencies : [mesa_dep, thread_dep, drm_uapi_dep,
++      cc.find_library('winmm'), cc.find_library('ws2_32'), cc.find_library('synchronization')],
++   c_args : ['-fvisibility=default'],
++   link_args : ['-Wl,--export-all-symbols', '-static'],
+ )
+-
+-libvirgl_inc = [
+-   inc_gallium,
+-   inc_configuration,
+-   include_directories(['.', 'venus', 'drm'])
+-]
+-
+-libvirgl_dep = declare_dependency(
+-   link_with: libvirgl,
+-   include_directories: libvirgl_inc
+-)
+-
+-libvirglrenderer = library(
+-   'virglrenderer',
+-   virglrenderer_sources,
+-   include_directories: [inc_gallium, inc_configuration],
+-   dependencies : [virgl_depends, libvirgl_dep, drm_uapi_dep],
+-   version : binary_age.to_string() + '.'
+-             + interface_age.to_string() + '.'
+-             + revision.to_string(),
+-   install : true
+-)
+-
+-pkg = import('pkgconfig')
+-pkg.generate(libvirglrenderer,
+-   description: 'virgl GL renderer',
+-   extra_cflags: pkg_cflags,
+-   subdirs: 'virgl'
+-)
+-
+-libvirglrenderer_dep = declare_dependency(
+-   link_with: libvirglrenderer,
+-   include_directories: libvirgl_inc,
+-   dependencies : [libvirgl_dep, gallium_dep]
+-)
+-
+ # Version header
+ version_conf = configuration_data()
+ version_conf.set('VIRGL_MAJOR_VERSION', virgl_major_version)
+diff --git a/src/venus/vkr_context.c b/src/venus/vkr_context.c
+index a79fe2f..e8de38e 100644
+--- a/src/venus/vkr_context.c
++++ b/src/venus/vkr_context.c
+@@ -196,9 +196,10 @@ static inline void
+ vkr_context_free_resource(struct hash_entry *entry)
+ {
+    struct vkr_resource *res = entry->data;
+-   if (res->fd_type == VIRGL_RESOURCE_FD_SHM)
+-      munmap(res->u.data, res->size);
+-   else if (res->u.fd >= 0)
++   if (res->fd_type == VIRGL_RESOURCE_FD_SHM) {
++      if (!res->borrowed)
++         munmap(res->u.data, res->size);
++   } else if (res->u.fd >= 0)
+       os_close_fd(res->u.fd);
+    free(res);
+ }
+@@ -244,6 +245,7 @@ vkr_context_import_resource_internal(struct vkr_context *ctx,
+    res->res_id = res_id;
+    res->fd_type = fd_type;
+    res->size = blob_size;
++   res->borrowed = false;
+ 
+    /* fd and mmap_ptr cannot be valid at the same time, but allowed to be -1 and NULL */
+    assert(fd < 0 || !mmap_ptr);
+@@ -260,6 +262,21 @@ vkr_context_import_resource_internal(struct vkr_context *ctx,
+    return true;
+ }
+ 
++bool
++gh_venus_context_map(struct vkr_context *ctx, uint32_t id, uint32_t size, void *data)
++{
++   if (vkr_context_get_resource(ctx, id) ||
++       !vkr_context_import_resource_internal(ctx, id, size, VIRGL_RESOURCE_FD_SHM, -1, data))
++      return false;
++
++   mtx_lock(&ctx->resource_mutex);
++   struct hash_entry *entry = _mesa_hash_table_search(ctx->resource_table, &id);
++   struct vkr_resource *res = entry->data;
++   res->borrowed = true;
++   mtx_unlock(&ctx->resource_mutex);
++   return true;
++}
++
+ static bool
+ vkr_context_import_resource_from_shm(struct vkr_context *ctx,
+                                      uint32_t res_id,
+diff --git a/src/venus/vkr_context.h b/src/venus/vkr_context.h
+index 12541a7..31daaa3 100644
+--- a/src/venus/vkr_context.h
++++ b/src/venus/vkr_context.h
+@@ -32,8 +32,11 @@ struct vkr_resource {
+    } u;
+ 
+    size_t size;
++   bool borrowed;
+ };
+ 
++bool gh_venus_context_map(struct vkr_context *ctx, uint32_t id, uint32_t size, void *data);
++
+ enum vkr_context_validate_level {
+    /* no validation */
+    VKR_CONTEXT_VALIDATE_NONE,
+diff --git a/src/venus/vkr_device.c b/src/venus/vkr_device.c
+index e5d603d..3b106c8 100644
+--- a/src/venus/vkr_device.c
++++ b/src/venus/vkr_device.c
+@@ -367,7 +367,7 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+    /* append extensions for our own use */
+    const char **exts = NULL;
+    uint32_t guest_ext_count = args->pCreateInfo->enabledExtensionCount;
+-   uint32_t ext_count = guest_ext_count + 6;
++   uint32_t ext_count = guest_ext_count + 7;
+    exts = malloc(sizeof(*exts) * ext_count);
+    if (!exts) {
+       args->ret = VK_ERROR_OUT_OF_HOST_MEMORY;
+@@ -392,6 +392,10 @@ vkr_dispatch_vkCreateDevice(struct vn_dispatch_context *dispatch,
+          exts[host_ext_count++] = "VK_KHR_external_memory_fd";
+    }
+ 
++   if (physical_dev->host_external_memory_host &&
++       !vkr_device_has_extension(exts, host_ext_count, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
++      exts[host_ext_count++] = VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME;
++
+    if (physical_dev->EXT_external_memory_dma_buf &&
+        !physical_dev->EXT_external_memory_dma_buf_synthesized &&
+        !vkr_device_has_extension(exts, host_ext_count, "VK_EXT_external_memory_dma_buf"))
+diff --git a/src/venus/vkr_device_memory.c b/src/venus/vkr_device_memory.c
+index 7c168fb..8d63a8f 100644
+--- a/src/venus/vkr_device_memory.c
++++ b/src/venus/vkr_device_memory.c
+@@ -30,6 +30,8 @@ vkr_get_fd_info_from_resource_info(struct vkr_context *ctx,
+                                    VkImportMemoryFdInfoKHR *out_fd,
+ #ifdef _WIN32
+                                    VkImportMemoryWin32HandleInfoKHR *out_win32,
++                                   VkImportMemoryHostPointerInfoEXT *out_host,
++                                   VkDeviceSize size,
+ #endif
+                                    const void **out_import_info)
+ {
+@@ -42,6 +44,25 @@ vkr_get_fd_info_from_resource_info(struct vkr_context *ctx,
+ 
+    VkExternalMemoryHandleTypeFlagBits handle_type;
+    switch (res->fd_type) {
++#ifdef _WIN32
++   case VIRGL_RESOURCE_FD_SHM:
++      if (!res->borrowed || !dev->physical_device->host_external_memory_host ||
++          !size || size > res->size) {
++         vkr_log("aperture import rejected: borrowed=%d host_ext=%d size=%llu blob=%llu",
++                 res->borrowed, dev->physical_device->host_external_memory_host,
++                 (unsigned long long)size, (unsigned long long)res->size);
++         return false;
++      }
++      vkr_log("importing aperture allocation (size %llu)", (unsigned long long)size);
++      *out_host = (VkImportMemoryHostPointerInfoEXT){
++         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++         .pNext = res_info->pNext,
++         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++         .pHostPointer = res->u.data,
++      };
++      *out_import_info = out_host;
++      return true;
++#endif
+    case VIRGL_RESOURCE_FD_DMABUF:
+ #ifdef _WIN32
+       /*
+@@ -330,6 +351,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+    VkImportMemoryWin32HandleInfoKHR local_import_win32_info = {
+       .handle = INVALID_HANDLE_VALUE,
+    };
++   VkImportMemoryHostPointerInfoEXT local_import_host_info;
+ #endif
+    const void *import_info = NULL;
+    VkImportMemoryResourceInfoMESA *res_info = NULL;
+@@ -339,7 +361,8 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       res_info = (VkImportMemoryResourceInfoMESA *)prev_of_res_info->pNext;
+       if (!vkr_get_fd_info_from_resource_info(ctx, dev, res_info, &local_import_info,
+ #ifdef _WIN32
+-                                              &local_import_win32_info,
++                                              &local_import_win32_info, &local_import_host_info,
++                                              alloc_info->allocationSize,
+ #endif
+                                               &import_info)) {
+          args->ret = VK_ERROR_INVALID_EXTERNAL_HANDLE;
+@@ -347,6 +370,10 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+       }
+ 
+       prev_of_res_info->pNext = import_info;
++#ifdef _WIN32
++      if (import_info == &local_import_host_info)
++         alloc_info->allocationSize = align64(alloc_info->allocationSize, getpagesize());
++#endif
+    }
+ 
+    VkExportMemoryAllocateInfo *export_info =
+@@ -491,6 +518,7 @@ vkr_dispatch_vkAllocateMemory(struct vn_dispatch_context *dispatch,
+ 
+    struct vkr_device_memory *mem = vkr_device_memory_create_and_add(ctx, args);
+    if (!mem) {
++      vkr_log("host vkAllocateMemory returned %d", args->ret);
+       if (local_import_info.fd >= 0)
+          os_close_fd(local_import_info.fd);
+ #ifdef _WIN32
+diff --git a/src/venus/vkr_instance.c b/src/venus/vkr_instance.c
+index a5002a3..7780ff7 100644
+--- a/src/venus/vkr_instance.c
++++ b/src/venus/vkr_instance.c
+@@ -3,6 +3,10 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#ifdef _WIN32
++#include <windows.h>
++#endif
++
+ #include "vkr_instance.h"
+ 
+ #include "venus-protocol/vn_protocol_renderer_instance.h"
+@@ -181,6 +185,32 @@ vkr_dispatch_vkCreateInstance(struct vn_dispatch_context *dispatch,
+    create_info->enabledLayerCount = layer_count;
+    create_info->ppEnabledLayerNames = layer_names;
+ 
++#ifdef _WIN32
++   HMODULE driver = LoadLibraryExW(L"gh-turnip.dll", NULL,
++      LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
++   if (!driver) {
++      vkr_log("failed to load the test Turnip ICD: %lu", GetLastError());
++      args->ret = VK_ERROR_INITIALIZATION_FAILED;
++      return;
++   }
++   VkDirectDriverLoadingInfoLUNARG driver_info = {
++      .sType = VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_INFO_LUNARG,
++      .pfnGetInstanceProcAddr = (PFN_vkGetInstanceProcAddrLUNARG)GetProcAddress(driver, "vk_icdGetInstanceProcAddr"),
++   };
++   VkDirectDriverLoadingListLUNARG driver_list = {
++      .sType = VK_STRUCTURE_TYPE_DIRECT_DRIVER_LOADING_LIST_LUNARG,
++      .pNext = create_info->pNext,
++      .mode = VK_DIRECT_DRIVER_LOADING_MODE_EXCLUSIVE_LUNARG,
++      .driverCount = 1,
++      .pDrivers = &driver_info,
++   };
++   if (!driver_info.pfnGetInstanceProcAddr) {
++      args->ret = VK_ERROR_INITIALIZATION_FAILED;
++      return;
++   }
++   create_info->pNext = &driver_list;
++   ext_names[ext_count++] = VK_LUNARG_DIRECT_DRIVER_LOADING_EXTENSION_NAME;
++#endif
+    assert(ext_count <= ARRAY_SIZE(ext_names));
+    create_info->enabledExtensionCount = ext_count;
+    create_info->ppEnabledExtensionNames = ext_names;
+diff --git a/src/venus/vkr_physical_device.c b/src/venus/vkr_physical_device.c
+index ac4477b..c9c7cae 100644
+--- a/src/venus/vkr_physical_device.c
++++ b/src/venus/vkr_physical_device.c
+@@ -339,6 +339,8 @@ vkr_physical_device_init_extensions(struct vkr_physical_device *physical_dev)
+       else if (!strcmp(props->extensionName, "VK_KHR_external_semaphore_fd"))
+          physical_dev->KHR_external_semaphore_fd = true;
+ #ifdef _WIN32
++      else if (!strcmp(props->extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME))
++         physical_dev->host_external_memory_host = true;
+       else if (!strcmp(props->extensionName, "VK_KHR_external_memory_win32"))
+          physical_dev->host_external_memory_win32 = true;
+       else if (!strcmp(props->extensionName, "VK_KHR_external_fence_win32"))
+diff --git a/src/venus/vkr_physical_device.h b/src/venus/vkr_physical_device.h
+index 5cefd3f..6af47ad 100644
+--- a/src/venus/vkr_physical_device.h
++++ b/src/venus/vkr_physical_device.h
+@@ -28,6 +28,7 @@ struct vkr_physical_device {
+    bool KHR_external_semaphore_fd;
+ 
+    bool host_external_memory_win32;
++   bool host_external_memory_host;
+    bool host_external_fence_win32;
+    bool host_external_semaphore_win32;
+ 
+diff --git a/src/venus/vkr_renderer.c b/src/venus/vkr_renderer.c
+index c43a96e..efb0eaa 100644
+--- a/src/venus/vkr_renderer.c
++++ b/src/venus/vkr_renderer.c
+@@ -99,6 +99,15 @@ vkr_renderer_lookup_context(uint32_t ctx_id)
+    return NULL;
+ }
+ 
++bool gh_venus_map_shared_blob(uint32_t context, uint32_t id, uint32_t size, void *data);
++
++__declspec(dllexport) bool
++gh_venus_map_shared_blob(uint32_t context, uint32_t id, uint32_t size, void *data)
++{
++   struct vkr_context *ctx = vkr_renderer_lookup_context(context);
++   return ctx && data && gh_venus_context_map(ctx, id, size, data);
++}
++
+ bool
+ vkr_renderer_create_context(uint32_t ctx_id,
+                             uint32_t ctx_flags,
